@@ -1,0 +1,34 @@
+==================================================
+FINAL MODEL EVALUATION (HAWKES PROCESS)
+==================================================
+
+Confusion Matrix:
+--------------------------------------------------
+             Pred UP  Pred SAME  Pred DOWN
+Actual UP          8       1416          1
+Actual SAME     1284     133535        441
+Actual DOWN        9       1380          1
+--------------------------------------------------
+
+Classification Report:
+              precision    recall  f1-score   support
+
+    Price UP       0.01      0.01      0.01      1425
+  Price SAME       0.98      0.99      0.98    135260
+  Price DOWN       0.00      0.00      0.00      1390
+
+    accuracy                           0.97    138075
+   macro avg       0.33      0.33      0.33    138075
+weighted avg       0.96      0.97      0.96    138075
+
+
+==================================================
+ECONOMIC METRIC: REALIZED P&L (1-Tick Hold)
+==================================================
+Total Directional Trades Executed: 1744
+Win Rate (After Spread Costs):     0.00%
+Cumulative Gross P&L:              -91.3500 TRY
+==================================================
+
+
+=== SIMULATION COMPLETE ===

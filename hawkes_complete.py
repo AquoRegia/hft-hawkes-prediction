@@ -1,4 +1,3 @@
-import json
 import os
 import time
 import pandas as pd
@@ -47,6 +46,13 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     df['tick_time'] = np.arange(len(df))
     df['price_change'] = df['midprice'].diff()
     df['past_sum_4'] = df['midprice'].rolling(window=4).sum()
+
+# Future Window: Sum of (t+7, t+8, t+9, t+10)
+# We take a 4-tick sum, then shift it backwards 10 rows so it aligns with 't'
+    df['future_sum_4'] = df['midprice'].rolling(window=4).sum().shift(-10)
+# ==========================================
+    df['change_ratio'] = (df['future_sum_4'] - df['past_sum_4']) / df['past_sum_4']
+
     
     
     return df
@@ -54,7 +60,6 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
 # ==========================================
 # 2. PURE PYTHON ESTIMATOR (Background Math)
 # ==========================================
-from scipy.optimize import minimize
 
 def fit_hawkes_scipy(t0, t1, T, initial_guess):
     """Custom MLE for Bivariate Hawkes with Dynamic Beta."""
@@ -98,7 +103,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     print("[Estimator] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
     window_ticks = 100
-    DELTA = 0.01
+    DELTA = 0.001
     
     # Initialize the very first "Warm Start" guess
     # Format: [mu0, mu1, a00, a01, a10, a11, beta]
@@ -122,9 +127,10 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         # Extract Hawkes Events
         df_window['tick_time'] = np.arange(len(df_window))
         df_window['price_change'] = df_window['midprice'].diff()
+
         
-        stream_0 = df_window[df_window['price_change'] > 0]['tick_time'].values
-        stream_1 = df_window[df_window['price_change'] < 0]['tick_time'].values
+        stream_0 = df_window[df_window['price_change'] > DELTA]['tick_time'].values
+        stream_1 = df_window[df_window['price_change'] < -DELTA]['tick_time'].values
         timestamps = [stream_0.astype(float), stream_1.astype(float)]
         
         # Fit Hawkes Process
@@ -188,7 +194,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     current_params = None
     last_flag = 0 
     start_tick = 100 
-    DELTA = 0.01
+    DELTA = 0.001
 
     
     print(f"[Predictor] Starting simulation of {total_ticks} ticks...")
@@ -253,10 +259,12 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
             predicted_event = 2 # DOWN
         else:
             predicted_event = 1 # SAME
-            
-        if price_change > 0.01:
+
+        THETA = 0.0002
+        change_ratio = df_full["change_ratio"].iloc[current_tick]
+        if change_ratio > THETA:
             actual_event = 0 # UP
-        elif price_change < -0.01:
+        elif change_ratio < -THETA:
             actual_event = 2 # DOWN
         else:
             actual_event = 1 # SAME
@@ -331,7 +339,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
 # 4. MAIN EXECUTION
 # ==========================================
 if __name__ == "__main__":
-    DATA_FILE = Path("AKBNK_20240816.csv") 
+    DATA_FILE = Path("AKBNK_20240806.csv") 
 
     # Clean up any leftover JSON files from previous test runs
     for file in ['market_state.json', 'hawkes_params.json', 'market_state_temp.json', 'hawkes_params_temp.json']:

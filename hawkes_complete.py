@@ -24,6 +24,10 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     # ==========================================
     # INSERTED: CONTINUOUS TRADING FILTER
     # ==========================================
+
+    #TODO: lIMIT TRADING TIMES FOR FASTER TRIALS (THAT HOPELESS LOL)
+
+
     start_time = pd.to_datetime("10:00:00").time()
     end_time = pd.to_datetime("18:00:00").time()
     df = df[(df["date"].dt.time >= start_time) & (df["date"].dt.time <= end_time)]
@@ -34,8 +38,13 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     # Reset index AFTER filtering so it cleanly starts at 0, 1, 2...
     df = df.reset_index(drop=True)
 
-    # Microprice Calculation (Imbalance-Weighted Mean)
+
+
+    #TODO: WTH IS SCALE?? FROM THE COPIED CODE OF ORIGINAL REPORT
+
     scale = 1000.0 if max(df["bidpx"].max(), df["askpx"].max()) > 1000 else 1.0
+
+    # Microprice Calculation (Imbalance-Weighted Mean)
     bid_px = df["bidpx"] / scale
     ask_px = df["askpx"] / scale
     bid_qty = df["bidqty"]
@@ -52,22 +61,24 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     df['future_sum_4'] = df['midprice'].rolling(window=4).sum().shift(-10)
 # ==========================================
     df['change_ratio'] = (df['future_sum_4'] - df['past_sum_4']) / df['past_sum_4']
-
-    
-    
+  
     return df
 
-# ==========================================
-# 2. PURE PYTHON ESTIMATOR (Background Math)
-# ==========================================
 
 def fit_hawkes_scipy(t0, t1, T, initial_guess):
-    """Custom MLE for Bivariate Hawkes with Dynamic Beta."""
-    
-    def nll(params):
-        # Unpack 7 parameters now (added beta)
-        mu0, mu1, a00, a01, a10, a11, beta = params
-        eps = 1e-10 
+    """Parameters:
+    - t0: timestamp array of buy orders
+    - t1: timestamp array of sell orders
+    - T:  The past time period which the estimator is trying to fit the data into 
+    - initial_guess: The previous guess made is used to shorten prediction time in minimize()
+    Uses the log likelihood accelerating strategy in "ACCELERATING MAXIMUM LIKELIHOOD ESTIMATION
+        FOR HAWKES POINT PROCESSES" paper. Please see the paper for the reason why var's r, k and phi are 
+        defined as such. 
+    """
+    eps = 1e-10 
+    def log_l1(params):
+        # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
+        mu0, _, a00, a01, _, _, b00, b01, _, _ = params
         
         ll0 = 0
         for t in t0:
@@ -89,12 +100,16 @@ def fit_hawkes_scipy(t0, t1, T, initial_guess):
         
         return (comp0 + comp1) - (ll0 + ll1)
 
-    # Bounds for the 7 parameters (Beta gets a max limit so it doesn't explode)
-    # mu0, mu1, a00, a01, a10, a11, beta
-    bounds = [(1e-5, None)] * 6 + [(0.1, 50.0)] 
+    def log_l2(params):
+        _, mu1, _, _, a10, a11, _, _, b10, b11 = params
+
+
+    # Bounds for the 7 parameters to avoid arbitrarily large and small values 
+    # follows same order as unpacking
+    bounds = [(1e-5, None)] * 6 + [(0.01, 50.0)] * 4
     
-    # Run Optimizer using the WARM START (initial_guess)
-    res = minimize(nll, initial_guess, bounds=bounds, method='L-BFGS-B')
+    # Run Optimizer using the (initial_guess)
+    res = minimize(nll, initial_guess, bounds=bounds, method='Nelder-Mead')
     
     mu0, mu1, a00, a01, a10, a11, optimal_beta = res.x
     return [mu0, mu1], [[a00, a01], [a10, a11]], optimal_beta
@@ -104,12 +119,16 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     df_full = load_and_clean_full_day(csv_path)
     window_ticks = 100
     DELTA = 0.001
-    
+
+    ##################
+    # TODO: FIX HERE #
+    ##################
+
     # Initialize the very first "Warm Start" guess
     # Format: [mu0, mu1, a00, a01, a10, a11, beta]
     current_guess = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5 ])
     
-    print("[Estimator] Engine running. Waiting for Predictor heartbeat...")
+    print("[Estimator] Engine running. Waiting for Predictor...")
 
     while True:
         current_market_tick = shared_tick.value
@@ -133,6 +152,10 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         stream_1 = df_window[df_window['price_change'] < -DELTA]['tick_time'].values
         timestamps = [stream_0.astype(float), stream_1.astype(float)]
         
+        ###########################
+        #TODO: Again needs fixing #
+        ###########################
+
         # Fit Hawkes Process
         if len(timestamps[0]) > 2 and len(timestamps[1]) > 2:
             
@@ -144,6 +167,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
                 initial_guess=current_guess
             )
             
+
             # 3. UPDATE THE WARM START for the next loop
             current_guess = np.array([
                 mu_calc[0], mu_calc[1], 

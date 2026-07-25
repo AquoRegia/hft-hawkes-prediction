@@ -65,42 +65,68 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     return df
 
 
-def fit_hawkes_scipy(t0, t1, T, initial_guess):
+def fit_hawkes_scipy(t0, t1, initial_guess):
     """Parameters:
     - t0: timestamp array of buy orders
     - t1: timestamp array of sell orders
-    - T:  The past time period which the estimator is trying to fit the data into 
     - initial_guess: The previous guess made is used to shorten prediction time in minimize()
     Uses the log likelihood accelerating strategy in "ACCELERATING MAXIMUM LIKELIHOOD ESTIMATION
         FOR HAWKES POINT PROCESSES" paper. Please see the paper for the reason why var's r, k and phi are 
         defined as such. 
     """
     eps = 1e-10 
-    def log_l1(params):
-        # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
-        mu0, _, a00, a01, _, _, b00, b01, _, _ = params
-        
-        ll0 = 0
-        for t in t0:
-            lam = mu0 + a00 * np.sum(np.exp(-beta * (t - t0[t0 < t]))) \
-                      + a01 * np.sum(np.exp(-beta * (t - t1[t1 < t])))
-            ll0 += np.log(max(lam, eps))
-            
-        ll1 = 0
-        for t in t1:
-            lam = mu1 + a11 * np.sum(np.exp(-beta * (t - t1[t1 < t]))) \
-                      + a10 * np.sum(np.exp(-beta * (t - t0[t0 < t])))
-            ll1 += np.log(max(lam, eps))
-            
-        int_t0 = np.sum(1 - np.exp(-beta * (T - t0)))
-        int_t1 = np.sum(1 - np.exp(-beta * (T - t1)))
-        
-        comp0 = mu0 * T + (a00 / max(beta, eps)) * int_t0 + (a01 / max(beta, eps)) * int_t1
-        comp1 = mu1 * T + (a10 / max(beta, eps)) * int_t0 + (a11 / max(beta, eps)) * int_t1
-        
-        return (comp0 + comp1) - (ll0 + ll1)
 
-    def log_l2(params):
+    #order event types in a single list with tuples (time_stamp, event type)
+    t_comb = []
+    while i < len(t0) and j < len(t1):
+        if t0[i] < t1[j]:
+            t_comb.append((t0[i], 0))
+            i+=1
+        else:
+            t_comb.append((t1[j],1))
+            j+=1
+    t_comb.extend((t0[x],0) for x in range(i,len(t0)))
+    t_comb.extend((t1[y], 1) for y in range(j, len(t1)))  
+    T = t_comb[0][0] - t_comb[-1][0]
+
+    # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
+
+    def log_l0(params):
+        # Optimizes parameters that affect down intensity
+        mu0, _, a00, a01, _, _, b00, b01, _, _ = params
+        phi0 = [0] 
+        phi1 = [0]
+        Q_k = 0
+        h = 0
+        r = 0
+        prev_t = t_comb[0]
+        #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
+        prev_state = None
+        for i in len(t_comb):
+            t = t_comb[i][0]
+            event = t_comb[i][1]
+            if prev_state == 0:
+                phi0.append(np.exp(b00*(t-prev_t))*(phi0[-1]+1))
+                phi1.append(np.exp(b01*(t-prev_t))*(phi1[-1]))
+            if prev_state == 1:
+                phi0.append(np.exp(b00*(t-prev_t))*(phi0[-1]))
+                phi1.append(np.exp(b01*(t-prev_t))*(phi1[-1]+1))                
+            if event == 0:
+                r += np.log(mu0 + a00*phi0[-1] + a01*phi1[-1])
+                h += a00/b00*(np.exp(-b00 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
+                prev_state = 0
+
+            if event == 1:
+                h += a01/b01*(np.exp(-b01 * (T - t[0])) - 1)  
+                prev_state = 1
+            prev_t = t
+
+        Q_k = r + h
+        L = Q_k - T * mu0
+        return L
+
+    def log_l1(params):
+        # Optimizes parameters that affect up intensity
         _, mu1, _, _, a10, a11, _, _, b10, b11 = params
 
 
@@ -136,7 +162,9 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         if current_market_tick < window_ticks:
             time.sleep(0.1)
             continue
-            
+        
+        #TODO: WHAT THE ACTUAL FUCK???
+
         # Slicing the window
         start_idx = current_market_tick - window_ticks
         df_window = df_full.iloc[start_idx:current_market_tick].copy()
@@ -163,7 +191,6 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             mu_calc, alpha_calc, beta_calc = fit_hawkes_scipy(
                 t0=timestamps[0], 
                 t1=timestamps[1], 
-                T=float(window_ticks),
                 initial_guess=current_guess
             )
             

@@ -7,10 +7,10 @@ from multiprocessing import Process, Value, Array
 from sklearn.metrics import confusion_matrix, classification_report, accuracy_score
 from scipy.optimize import minimize
 
+# Bu koda sormuşlar senin neren eğri, kod da cevaplamış, benim nerem doğru ki...
 
-# ==========================================
-# 1. SHARED DATA LOADER
-# ==========================================
+#Extracting and formatting data from the csv files
+
 def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     """Loads CSV, computes Imbalance-Weighted Microprice, and extracts tick timestamps."""
     usecols = ["date", "bidpx", "askpx", "bidqty", "askqty", "volume"]
@@ -20,29 +20,23 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
 
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.dropna(subset=["date"])
-    
-    # ==========================================
-    # INSERTED: CONTINUOUS TRADING FILTER
-    # ==========================================
 
-    #TODO: lIMIT TRADING TIMES FOR FASTER TRIALS (THAT HOPELESS LOL)
+    #TODO: lIMIT TRADING TIMES FOR FASTER TRIALS (not urgent)
 
+    #limit the simulation to logical trading hours
 
     start_time = pd.to_datetime("10:00:00").time()
     end_time = pd.to_datetime("18:00:00").time()
     df = df[(df["date"].dt.time >= start_time) & (df["date"].dt.time <= end_time)]
-    # ==========================================
+
+    #Filter out weird rows of data that may appear?
 
     df = df[(df["bidpx"] > 0) & (df["askpx"] > 0) & (df["askpx"] >= df["bidpx"])].copy()
     
     # Reset index AFTER filtering so it cleanly starts at 0, 1, 2...
     df = df.reset_index(drop=True)
 
-
-
-    #TODO: WTH IS SCALE?? FROM THE COPIED CODE OF ORIGINAL REPORT
-
-    scale = 1000.0 if max(df["bidpx"].max(), df["askpx"].max()) > 1000 else 1.0
+    scale = 1000.0 #2024 ağustosta hisse fiyatı 58-59 civarı olduğu için hardcoded yazdım
 
     # Microprice Calculation (Imbalance-Weighted Mean)
     bid_px = df["bidpx"] / scale
@@ -50,19 +44,20 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     bid_qty = df["bidqty"]
     ask_qty = df["askqty"]
 
+    #This is the most basic definition but not used rn
     df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
-
-    df['tick_time'] = np.arange(len(df))
     df['price_change'] = df['midprice'].diff()
-    df['past_sum_4'] = df['midprice'].rolling(window=4).sum()
 
-# Future Window: Sum of (t+7, t+8, t+9, t+10)
-# We take a 4-tick sum, then shift it backwards 10 rows so it aligns with 't'
+    #Used to label all rows (not point events yet and i am unsure if this has actual functionality rn - need to investigate)
+    df['tick_time'] = np.arange(len(df))
+
+    #The actual definition for midprice requested
+    df['past_sum_4'] = df['midprice'].rolling(window=4).sum()
+    # Future Window: Sum of (t+7, t+8, t+9, t+10)
+    # We take a 4-tick sum, then shift it backwards 10 rows so it aligns with 't'
     df['future_sum_4'] = df['midprice'].rolling(window=4).sum().shift(-10)
-# ==========================================
     df['change_ratio'] = (df['future_sum_4'] - df['past_sum_4']) / df['past_sum_4']
-  
-    return df
+    return df #all checks done ig?
 
 
 def fit_hawkes_scipy(t0, t1, initial_guess):
@@ -134,7 +129,6 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         h = 0
         r = 0
         prev_t = t_comb[0]
-        #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
         prev_state = None
         for i in len(t_comb):
             t = t_comb[i][0]
@@ -171,41 +165,31 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
     return [[mu0, a00, a01, b00, b01],[mu1, a10, a11, b10, b11]]
 
+# The process responsible for MLLE
+
 def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     print("[Estimator] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
     window_ticks = 100
-    DELTA = 0.001
+    DELTA = 0.01 #debatable
 
     ##################
     # TODO: FIX HERE #
     ##################
 
-    # Initialize the very first "Warm Start" guess
-    # Format: [mu0, mu1, a00, a01, a10, a11, beta]
-    current_guess = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5 ])
+    # Initialize the very first "Warm Start" guess to pass into optimizer
+    # Format: [mu0, mu1, a00, a01, a10, a11, b00, b01, b10, b11]
+    current_guess = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.5, 0.5, 0.5]) #pure guesswork right now
     
     print("[Estimator] Engine running. Waiting for Predictor...")
 
     while True:
         current_market_tick = shared_tick.value
-            
-        if current_market_tick < window_ticks:
-            time.sleep(0.1)
-            continue
         
         #TODO: WHAT THE ACTUAL FUCK???
-
-        # Slicing the window
-        start_idx = current_market_tick - window_ticks
-        df_window = df_full.iloc[start_idx:current_market_tick].copy()
         
         real_start_time = time.time()
         
-        # Extract Hawkes Events
-        df_window['tick_time'] = np.arange(len(df_window))
-        df_window['price_change'] = df_window['midprice'].diff()
-
         
         stream_0 = df_window[df_window['price_change'] > DELTA]['tick_time'].values
         stream_1 = df_window[df_window['price_change'] < -DELTA]['tick_time'].values
@@ -218,8 +202,8 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         # Fit Hawkes Process
         if len(timestamps[0]) > 2 and len(timestamps[1]) > 2:
             
-            # 2. Run our custom SciPy MLE using the Warm Start
-            mu_calc, alpha_calc, beta_calc = fit_hawkes_scipy(
+            # Run MLLE using the previous parameters as initial_guess
+            param0, param1 = fit_hawkes_scipy(
                 t0=timestamps[0], 
                 t1=timestamps[1], 
                 initial_guess=current_guess
@@ -227,33 +211,22 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             
 
             # 3. UPDATE THE WARM START for the next loop
-            current_guess = np.array([
-                mu_calc[0], mu_calc[1], 
-                alpha_calc[0][0], alpha_calc[0][1], 
-                alpha_calc[1][0], alpha_calc[1][1], 
-                beta_calc
-            ])
+            current_guess = np.array([*param0, *param1])
             
             # 4. Write safely to Shared Memory Array (Including dynamic beta!)
             with shared_params.get_lock():
-                shared_params[:] = [
-                    mu_calc[0], mu_calc[1], 
-                    alpha_calc[0][0], alpha_calc[0][1], 
-                    alpha_calc[1][0], alpha_calc[1][1], 
-                    beta_calc
-                ]
+                shared_params[:] = [*param0, *param1]                
             
             # 5. Increment the flag to notify the Predictor
             shared_flag.value += 1
             
             latency = time.time() - real_start_time
-            print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}s | New Beta: {beta_calc:.2f}")
+            print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
         else:
             time.sleep(0.5)
 
-# ==========================================
-# 3. THE PREDICTOR PROCESS (Live Tick Stream)
-# ==========================================
+# TODO: DÜZELT BURAYI DA
+
 def calculate_intensities(params, recent_s0, recent_s1, current_tick):
     mu = np.array(params['mu'])
     alpha = np.array(params['alpha'])
@@ -266,6 +239,8 @@ def calculate_intensities(params, recent_s0, recent_s1, current_tick):
             if time_diff > 0:
                 intensities += alpha[:, event_type] * np.exp(-beta * time_diff)
     return intensities
+
+# The process that makes the predictions using parameters from estimator process
 
 def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     print("[Predictor] Booting up and loading data...")
@@ -330,6 +305,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         recent_s1 = recent_df[recent_df['price_change'] < -DELTA]['tick_time'].values
 
         intensities = calculate_intensities(current_params, recent_s0, recent_s1, current_tick)
+
+        # TODO: Is this really the best way? And what values do the intensities even take??? Print them ASAP.
         
         # Calculate Intensity Imbalance
         imbalance = intensities[0] - intensities[1]
@@ -342,6 +319,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         else:
             predicted_event = 1 # SAME
 
+        #TODO: Csv dosyasında değerlere bakarak adam akıllı theta belirle
         THETA = 0.0002
         change_ratio = df_full["change_ratio"].iloc[current_tick]
         if change_ratio > THETA:
@@ -357,9 +335,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         if len(y_true) % 500 == 0:
             print(f"[Predictor] Tick {current_tick} | Evaluated {len(y_true)} ticks...")
 
-    # ==========================================
-    # 5. FINAL EVALUATION 
-    # ==========================================
+    # Evaluation of model (TODO: Update these too, they can be a bit more useful tbh)
+    
     print("\n" + "="*50)
     print("FINAL MODEL EVALUATION (HAWKES PROCESS)")
     print("="*50)
@@ -388,7 +365,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     winning_trades = 0
     
     # Extract raw bid/ask arrays to calculate the cost of crossing the spread
-    scale = 1000.0 if max(df_full["bidpx"].max(), df_full["askpx"].max()) > 1000 else 1.0
+    scale = 1000.0 
     ask_px = df_full['askpx'].values / scale
     bid_px = df_full['bidpx'].values / scale
     
@@ -417,9 +394,10 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     print(f"Win Rate (After Spread Costs):     {win_rate:.2f}%")
     print(f"Cumulative Gross P&L:              {cumulative_pnl:.4f} TRY")
     print("="*50 + "\n")
-# ==========================================
-# 4. MAIN EXECUTION
-# ==========================================
+
+
+# main execution part
+
 if __name__ == "__main__":
     DATA_FILE = Path("AKBNK_20240806.csv") 
 
@@ -430,15 +408,15 @@ if __name__ == "__main__":
 
     print("=== STARTING QUANTITATIVE ARCHITECTURE ===")
     
-   # 1. Create Shared Memory Objects (RAM)
+    # Creating Shared Memory Objects in RAM to leave SSD at peace
     # 'i' = integer, 'd' = double precision float
-    shared_tick = Value('i', 0)  
-    shared_flag = Value('i', 0)  # Acts as an update counter
-    
-    # Array to hold 7 parameters: [mu0, mu1, a00, a01, a10, a11, beta]
-    shared_params = Array('d', [0.0] * 7) 
+    shared_tick = Value('i', 0)  #current processed tick in market
+    shared_flag = Value('i', 0)  # Acts as a couter that is updated everytime there are new params available
 
-    # 2. Pass the memory addresses into the processes
+    # Array to hold all parameters
+    shared_params = Array('d', [0.0] * 10) 
+
+    # Pass the memory addresses into the processes
     estimator_process = Process(target=run_estimator, args=(DATA_FILE, shared_tick, shared_params, shared_flag))
     predictor_process = Process(target=run_predictor, args=(DATA_FILE, shared_tick, shared_params, shared_flag))
 

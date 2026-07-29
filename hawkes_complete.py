@@ -128,17 +128,48 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
     def log_l1(params):
         # Optimizes parameters that affect up intensity
         _, mu1, _, _, a10, a11, _, _, b10, b11 = params
+        phi0 = [0] 
+        phi1 = [0]
+        Q_k = 0
+        h = 0
+        r = 0
+        prev_t = t_comb[0]
+        #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
+        prev_state = None
+        for i in len(t_comb):
+            t = t_comb[i][0]
+            event = t_comb[i][1]
+            if prev_state == 0:
+                phi0.append(np.exp(b10*(t-prev_t))*(phi0[-1]+1))
+                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]))
+            if prev_state == 1:
+                phi0.append(np.exp(b10*(t-prev_t))*(phi0[-1]))
+                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]+1))                
+            if event == 1:
+                r += np.log(mu1 + a10*phi0[-1] + a11*phi1[-1])
+                h += a11/b11*(np.exp(-b11 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
+                prev_state = 1
 
+            if event == 0:
+                h += a10/b10*(np.exp(-b10 * (T - t[0])) - 1)  
+                prev_state = 0
+            prev_t = t
 
-    # Bounds for the 7 parameters to avoid arbitrarily large and small values 
+        Q_k = r + h
+        L = Q_k - T * mu1
+        return L
+
+    # Bounds for the 10 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
-    bounds = [(1e-5, None)] * 6 + [(0.01, 50.0)] * 4
+    bounds = [(1e-5, None)] * 3 + [(0.01, 50.0)] * 2
     
     # Run Optimizer using the (initial_guess)
-    res = minimize(nll, initial_guess, bounds=bounds, method='Nelder-Mead')
+    res0 = minimize(log_l0, initial_guess, bounds=bounds, method='Nelder-Mead')
+    res1 = minimize(log_l1, initial_guess, bounds=bounds, method='Nelder-Mead')
     
-    mu0, mu1, a00, a01, a10, a11, optimal_beta = res.x
-    return [mu0, mu1], [[a00, a01], [a10, a11]], optimal_beta
+    mu0, a00, a01, b00, b01 = res0.x #params for down intensity
+    mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
+    return [[mu0, a00, a01, b00, b01],[mu1, a10, a11, b10, b11]]
 
 def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     print("[Estimator] Booting up and loading data...")

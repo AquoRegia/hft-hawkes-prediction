@@ -32,6 +32,10 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     #Filter out weird rows of data that may appear?
 
     df = df[(df["bidpx"] > 0) & (df["askpx"] > 0) & (df["askpx"] >= df["bidpx"])].copy()
+
+    # creating a column for clean second.microsecond timestamps to be used in MLLE
+    anchor_10am = df["date"].dt.normalize() + pd.Timedelta(hours=10)
+    df["sec_t"] = (df["date"] - anchor_10am).dt.total_seconds()
     
     # Reset index AFTER filtering so it cleanly starts at 0, 1, 2...
     df = df.reset_index(drop=True)
@@ -45,8 +49,8 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     ask_qty = df["askqty"]
 
     #This is the most basic definition but not used rn
-    df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
-    df['price_change'] = df['midprice'].diff()
+    #df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
+    #df['price_change'] = df['midprice'].diff()
 
     #Used to label all rows (not point events yet and i am unsure if this has actual functionality rn - need to investigate)
     df['tick_time'] = np.arange(len(df))
@@ -57,6 +61,7 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     # We take a 4-tick sum, then shift it backwards 10 rows so it aligns with 't'
     df['future_sum_4'] = df['midprice'].rolling(window=4).sum().shift(-10)
     df['change_ratio'] = (df['future_sum_4'] - df['past_sum_4']) / df['past_sum_4']
+    df['mp_change'] = df["change_ratio"].diff()
     return df #all checks done ig?
 
 
@@ -163,7 +168,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
     
     mu0, a00, a01, b00, b01 = res0.x #params for down intensity
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
-    return [[mu0, a00, a01, b00, b01],[mu1, a10, a11, b10, b11]]
+    return [mu0, a00, a01, b00, b01],[mu1, a10, a11, b10, b11]
 
 # The process responsible for MLLE
 
@@ -173,39 +178,40 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     window_ticks = 100
     DELTA = 0.01 #debatable
 
-    ##################
-    # TODO: FIX HERE #
-    ##################
-
     # Initialize the very first "Warm Start" guess to pass into optimizer
     # Format: [mu0, mu1, a00, a01, a10, a11, b00, b01, b10, b11]
     current_guess = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.5, 0.5, 0.5]) #pure guesswork right now
-    
+    ts0 = []
+    ts1 = []
     print("[Estimator] Engine running. Waiting for Predictor...")
 
     while True:
         current_market_tick = shared_tick.value
-        
-        #TODO: WHAT THE ACTUAL FUCK???
+
+        # extracting up and down events
+
+        if current_market_tick > 1:
+            p_change = df_full["mp_change"].iloc(current_market_tick)
+
+            if p_change > DELTA:
+                ts1.append(df_full["sec_t"].iloc(current_market_tick))
+                if len(ts1) > 10:
+                    ts1.pop(0)
+            if p_change < DELTA:
+                ts0.append(df_full["sec_t"].iloc(current_market_tick))
+                if len(ts0) > 10:
+                    ts0.pop(0)
         
         real_start_time = time.time()
-        
-        
-        stream_0 = df_window[df_window['price_change'] > DELTA]['tick_time'].values
-        stream_1 = df_window[df_window['price_change'] < -DELTA]['tick_time'].values
-        timestamps = [stream_0.astype(float), stream_1.astype(float)]
-        
-        ###########################
-        #TODO: Again needs fixing #
-        ###########################
+    
 
         # Fit Hawkes Process
-        if len(timestamps[0]) > 2 and len(timestamps[1]) > 2:
+        if len(ts0) > 2 and len(ts1) > 2:
             
             # Run MLLE using the previous parameters as initial_guess
             param0, param1 = fit_hawkes_scipy(
-                t0=timestamps[0], 
-                t1=timestamps[1], 
+                t0=ts0, 
+                t1=ts1, 
                 initial_guess=current_guess
             )
             
@@ -222,8 +228,6 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             
             latency = time.time() - real_start_time
             print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
-        else:
-            time.sleep(0.5)
 
 # TODO: DÜZELT BURAYI DA
 

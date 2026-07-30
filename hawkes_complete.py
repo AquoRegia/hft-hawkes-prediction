@@ -1,5 +1,6 @@
 import os
 import time
+import json
 import pandas as pd
 import numpy as np
 from pathlib import Path
@@ -78,6 +79,8 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
     #order event types in a single list with tuples (time_stamp, event type)
     t_comb = []
+    i = 0
+    j = 0
     while i < len(t0) and j < len(t1):
         if t0[i] < t1[j]:
             t_comb.append((t0[i], 0))
@@ -93,7 +96,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
     def log_l0(params):
         # Optimizes parameters that affect down intensity
-        mu0, _, a00, a01, _, _, b00, b01, _, _ = params
+        mu0, a00, a01, b00, b01 = params
         phi0 = [0] 
         phi1 = [0]
         Q_k = 0
@@ -102,7 +105,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         prev_t = t_comb[0]
         #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
         prev_state = None
-        for i in len(t_comb):
+        for i in range(len(t_comb)):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
@@ -117,7 +120,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
                 prev_state = 0
 
             if event == 1:
-                h += a01/b01*(np.exp(-b01 * (T - t[0])) - 1)  
+                h += a01/b01*(np.exp(-b01 * (T - t)) - 1)  
                 prev_state = 1
             prev_t = t
 
@@ -127,7 +130,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
     def log_l1(params):
         # Optimizes parameters that affect up intensity
-        _, mu1, _, _, a10, a11, _, _, b10, b11 = params
+        mu1, a10, a11, b10, b11 = params
         phi0 = [0] 
         phi1 = [0]
         Q_k = 0
@@ -150,7 +153,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
                 prev_state = 1
 
             if event == 0:
-                h += a10/b10*(np.exp(-b10 * (T - t[0])) - 1)  
+                h += a10/b10*(np.exp(-b10 * (T - t)) - 1)  
                 prev_state = 0
             prev_t = t
 
@@ -158,13 +161,13 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         L = Q_k - T * mu1
         return L
 
-    # Bounds for the 10 parameters to avoid arbitrarily large and small values 
+    # Bounds for the 5 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
     bounds = [(1e-5, None)] * 3 + [(0.01, 50.0)] * 2
     
     # Run Optimizer using the (initial_guess)
-    res0 = minimize(log_l0, initial_guess, bounds=bounds, method='Nelder-Mead')
-    res1 = minimize(log_l1, initial_guess, bounds=bounds, method='Nelder-Mead')
+    res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
+    res1 = minimize(log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
     
     mu0, a00, a01, b00, b01 = res0.x #params for down intensity
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
@@ -175,12 +178,11 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     print("[Estimator] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
-    window_ticks = 100
-    DELTA = 0.01 #debatable
+    DELTA = 0.01 # This is something to think about tbh
 
     # Initialize the very first "Warm Start" guess to pass into optimizer
-    # Format: [mu0, mu1, a00, a01, a10, a11, b00, b01, b10, b11]
-    current_guess = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.5, 0.5, 0.5]) #pure guesswork right now
+    # Format: [mu0, a00, a01, b00, b01, mu1, a10, a11, b10, b11]
+    current_guess = np.array([[0.1, 0.1, 0.1, 0.5, 0.5], [0.1, 0.1, 0.1, 0.5, 0.5]]) #pure guesswork right now
     ts0 = []
     ts1 = []
     print("[Estimator] Engine running. Waiting for Predictor...")
@@ -188,7 +190,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
     while True:
         current_market_tick = shared_tick.value
 
-        # extracting up and down events
+        # extracting up and down events and building queues 
 
         if current_market_tick > 1:
             p_change = df_full["mp_change"].iloc(current_market_tick)
@@ -204,27 +206,29 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         
         real_start_time = time.time()
     
-
-        # Fit Hawkes Process
         if len(ts0) > 2 and len(ts1) > 2:
-            
             # Run MLLE using the previous parameters as initial_guess
-            param0, param1 = fit_hawkes_scipy(
-                t0=ts0, 
-                t1=ts1, 
-                initial_guess=current_guess
-            )
-            
+            param0, param1 = fit_hawkes_scipy(t0=ts0, t1=ts1, initial_guess=current_guess) 
 
-            # 3. UPDATE THE WARM START for the next loop
-            current_guess = np.array([*param0, *param1])
+            # Updates initial_guess for the next loop
+            current_guess = np.array([[*param0], [*param1]])
             
-            # 4. Write safely to Shared Memory Array (Including dynamic beta!)
+            # Write to shared mem array
             with shared_params.get_lock():
                 shared_params[:] = [*param0, *param1]                
             
-            # 5. Increment the flag to notify the Predictor
+            # Increment the flag to notify the predictor that new parameters have arrived
             shared_flag.value += 1
+            if shared_flag.value == 20:
+                payload = {"parameters": {
+                    "mu": [param0[0], param1[0]],
+                    "alpha": [param0[1:3], param1[1:3]],
+                    "beta": [param0[3:],param1[3:]]
+                }
+    } 
+                with open(PARAM_FILE, "w") as f:
+                    json.dump(payload, f, indent=4)
+                shared_flag.value = 0
             
             latency = time.time() - real_start_time
             print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
@@ -267,7 +271,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         shared_tick.value = current_tick
 
         # 2. Check for fresh parameters via the flag
-        if shared_flag.value > last_flag:
+        if shared_flag.value != last_flag:
             # Lock the array briefly to copy the floats safely
             with shared_params.get_lock():
                 p = shared_params[:]
@@ -404,6 +408,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
 
 if __name__ == "__main__":
     DATA_FILE = Path("AKBNK_20240806.csv") 
+    PARAM_FILE = "params.json"
+    INT_FILE = "intensities.json"
 
     # Clean up any leftover JSON files from previous test runs
     for file in ['market_state.json', 'hawkes_params.json', 'market_state_temp.json', 'hawkes_params_temp.json']:

@@ -75,7 +75,6 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         FOR HAWKES POINT PROCESSES" paper. Please see the paper for the reason why var's r, k and phi are 
         defined as such. 
     """
-    eps = 1e-10 
 
     #order event types in a single list with tuples (time_stamp, event type)
     t_comb = []
@@ -219,15 +218,32 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             
             # Increment the flag to notify the predictor that new parameters have arrived
             shared_flag.value += 1
+
+            # Log the values
             if shared_flag.value == 20:
-                payload = {"parameters": {
-                    "mu": [param0[0], param1[0]],
-                    "alpha": [param0[1:3], param1[1:3]],
-                    "beta": [param0[3:],param1[3:]]
+                payload = {
+                    "parameters": {
+                        "mu": [float(param0[0]), float(param1[0])],
+                        "alpha": [
+                            [float(x) for x in param0[1:3]], 
+                            [float(x) for x in param1[1:3]]
+                        ],
+                        "beta": [
+                            [float(x) for x in param0[3:]], 
+                            [float(x) for x in param1[3:]]
+                        ],
+                        "a/b": [
+                            float(param0[1]) / float(param0[3]), 
+                            float(param0[2]) / float(param0[4]), 
+                            float(param1[1]) / float(param1[3]), 
+                            float(param1[2]) / float(param1[4])
+                        ]
+                    }
                 }
-    } 
+                
                 with open(PARAM_FILE, "w") as f:
                     json.dump(payload, f, indent=4)
+
                 shared_flag.value = 0
             
             latency = time.time() - real_start_time

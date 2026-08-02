@@ -54,7 +54,7 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     df['price_change'] = df['midprice'].diff()
 
     #Used to label all rows (not point events yet and i am unsure if this has actual functionality rn - need to investigate)
-    df['tick_time'] = np.arange(len(df))
+    # df['tick_time'] = np.arange(len(df)) - yeah wth is this -
 
     #The actual definition for midprice requested
     df['past_sum_4'] = df['midprice'].rolling(window=4).sum()
@@ -166,8 +166,8 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
     bounds = [(1e-5, None)] * 3 + [(0.01, 50.0)] * 2
     
     # Run Optimizer using the (initial_guess)
-    res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
-    res1 = minimize(log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
+    res0 = minimize(-log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
+    res1 = minimize(-log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
     
     mu0, a00, a01, b00, b01 = res0.x #params for down intensity
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
@@ -193,7 +193,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         # extracting up and down events and building queues 
 
         if current_market_tick > 1:
-            p_change = df_full["mp_change"].iloc(current_market_tick)
+            p_change = df_full["price_change"].iloc(current_market_tick)
 
             if p_change > DELTA:
                 ts1.append(df_full["sec_t"].iloc(current_market_tick))
@@ -221,7 +221,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             shared_flag.value += 1
 
             # Log the values
-            if shared_flag.value == 20:
+            if shared_flag.value == 50:
                 payload = {
                     "parameters": {
                         "mu": [float(param0[0]), float(param1[0])],
@@ -283,16 +283,20 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     total_ticks = len(df_full) 
     
     y_true, y_pred = [], []
-    current_params = None
+    params = None
     last_flag = 0 
     DELTA = 0.01
 
-    
     print(f"[Predictor] Starting simulation of {total_ticks} ticks...")
+
+    # This sleeping mechanism is built so that it throthles the processing of market ticks
+    # and simulates uneven arrival times as close as possible. Note that slowing down excessively gives 
+    # too much time for estimator to run. On FPGA, I don't believe MLE can happen in much reasonable speeds.
+
     SPEED_MULTIPLIER = 500.0
     MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
 
-    for current_tick in range(total_ticks):
+    for current_tick in range(1, total_ticks):
         # Broadcast current market tick that is being simulated into estimator
         shared_tick.value = current_tick
 
@@ -307,47 +311,64 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
             time.sleep(0.01)
             continue
         
-
-        current_time = df_full['date'].iloc[current_tick]
-        prev_time = df_full['date'].iloc[current_tick - 1]
-        delta_seconds = (current_time - prev_time).total_seconds()
+        # simulation speed stuff
+        current_time = df_full['sec_t'].iloc[current_tick]
+        prev_time = df_full['sec_t'].iloc[current_tick - 1]
+        delta_seconds = current_time - prev_time
         
         if delta_seconds > 0:
             sleep_time = delta_seconds / SPEED_MULTIPLIER
             
-            # Smart Sleep: Only pause the CPU if the gap is meaningful
+            # Only pause the CPU if the gap is meaningful
             if sleep_time > MIN_SLEEP_THRESHOLD:
                 time.sleep(sleep_time)
 
-        # 3. Process the Tick
+        # Process the current tick
         price_change = df_full['price_change'].iloc[current_tick]
         if pd.isna(price_change):
             continue
-            
-            
-        # 4. Predict
-        lookback_idx = max(0, current_tick - 50)
-        recent_df = df_full.iloc[lookback_idx:current_tick]
-        recent_s0 = recent_df[recent_df['price_change'] > DELTA]['tick_time'].values
-        recent_s1 = recent_df[recent_df['price_change'] < -DELTA]['tick_time'].values
 
-        intensities = calculate_intensities(current_params, recent_s0, recent_s1, current_tick)
+        ts1 = []
+        ts0 = []
+            
+        if current_tick > 1:
+            p_change = df_full["price_change"].iloc(current_tick)
 
-        # TODO: Is this really the best way? And what values do the intensities even take??? Print them ASAP.
+            if p_change > DELTA:
+                ts1.append(df_full["sec_t"].iloc(current_tick))
+                if len(ts1) > 10:
+                    ts1.pop(0)
+            if p_change < DELTA:
+                ts0.append(df_full["sec_t"].iloc(current_tick))
+                if len(ts0) > 10:
+                    ts0.pop(0)
+
+        lam0, lam1 = calculate_intensities(params, ts0, ts1, current_time)
+
+        if last_flag == 49:
+            payload = {"time: ": current_time,
+                       "intensities:": [float(lam0), float(lam1)]
+                      }
+
+            with open(PARAM_FILE, "w") as f:
+                json.dump(payload, f, indent=4)
+                print("Dumped intensities to .json file")
+            
         
         # Calculate Intensity Imbalance
-        imbalance = intensities[0] - intensities[1]
-        CONFIDENCE_THRESHOLD = 0.6
-        # 3-CLASS LOGIC (UP=0, DOWN=2, SAME=1)
+        imbalance = lam0 - lam1
+        CONFIDENCE_THRESHOLD = 0.2 # I HONESTLY DON'T KNOW!!!!!
+
+        # 3-CLASS LOGIC (UP=0, DOWN=2, SAME=1) (due to indexing of confusion matrix)
         if imbalance > CONFIDENCE_THRESHOLD:
-            predicted_event = 0 # UP
-        elif imbalance < -CONFIDENCE_THRESHOLD:
             predicted_event = 2 # DOWN
+        elif imbalance < -CONFIDENCE_THRESHOLD:
+            predicted_event = 0 # UP
         else:
             predicted_event = 1 # SAME
 
-        #TODO: Csv dosyasında değerlere bakarak adam akıllı theta belirle
-        THETA = 0.0002
+        #TODO: Csv dosyasında değerlere bakarak (ve triallardan) adam akıllı theta belirle
+        THETA = 0.002
         change_ratio = df_full["change_ratio"].iloc[current_tick]
         if change_ratio > THETA:
             actual_event = 0 # UP
@@ -383,10 +404,13 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     
     print("\nClassification Report:")
     print(classification_report(y_true, y_pred, labels=[0, 1, 2], target_names=["Price UP", "Price SAME", "Price DOWN"], zero_division=0))
-    print("\n" + "="*50)
-    print("ECONOMIC METRIC: REALIZED P&L (1-Tick Hold)")
-    print("="*50)
-    
+    #print("\n" + "="*50)
+
+    #print("ECONOMIC METRIC: REALIZED P&L (1-Tick Hold)")
+    #print("="*50)
+
+
+    """
     cumulative_pnl = 0.0
     total_trades = 0
     winning_trades = 0
@@ -421,7 +445,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     print(f"Win Rate (After Spread Costs):     {win_rate:.2f}%")
     print(f"Cumulative Gross P&L:              {cumulative_pnl:.4f} TRY")
     print("="*50 + "\n")
-
+"""
 
 # main execution part
 

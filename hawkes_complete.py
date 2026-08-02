@@ -50,8 +50,8 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     ask_qty = df["askqty"]
 
     #This is the most basic definition but not used rn
-    #df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
-    #df['price_change'] = df['midprice'].diff()
+    df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
+    df['price_change'] = df['midprice'].diff()
 
     #Used to label all rows (not point events yet and i am unsure if this has actual functionality rn - need to investigate)
     df['tick_time'] = np.arange(len(df))
@@ -76,7 +76,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         defined as such. 
     """
 
-    #order event types in a single list with tuples (time_stamp, event type)
+    # order event types in a single list with tuples (time_stamp, event type)
     t_comb = []
     i = 0
     j = 0
@@ -145,7 +145,8 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
                 phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]))
             if prev_state == 1:
                 phi0.append(np.exp(b10*(t-prev_t))*(phi0[-1]))
-                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]+1))                
+                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]+1)) 
+
             if event == 1:
                 r += np.log(mu1 + a10*phi0[-1] + a11*phi1[-1])
                 h += a11/b11*(np.exp(-b11 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
@@ -210,7 +211,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             param0, param1 = fit_hawkes_scipy(t0=ts0, t1=ts1, initial_guess=current_guess) 
 
             # Updates initial_guess for the next loop
-            current_guess = np.array([[*param0], [*param1]])
+            current_guess = np.array([param0, param1])
             
             # Write to shared mem array
             with shared_params.get_lock():
@@ -243,26 +244,36 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
                 
                 with open(PARAM_FILE, "w") as f:
                     json.dump(payload, f, indent=4)
+                    print("Dumped parameters to .json file")
 
                 shared_flag.value = 0
             
             latency = time.time() - real_start_time
             print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
 
-# TODO: DÜZELT BURAYI DA
+# TODO: DÜZELT BURAYI DA (yeni array formatına uydur)
 
-def calculate_intensities(params, recent_s0, recent_s1, current_tick):
-    mu = np.array(params['mu'])
-    alpha = np.array(params['alpha'])
-    beta = params['beta']
-    intensities = np.copy(mu)
+def calculate_intensities(params, t0, t1, cur_t):
+
+    # calculates the up/down intensities from the recent event timestamps and the current timestamp
+    # t0: past down events
+    # t1: past up events
+    # cur_t: current time in market
+
+    mu0, a00, a01, b00, b01, mu1, a10, a11, b10, b11 = params
+
+    # order event types in a single list with tuples (time_stamp, event type)
+    lam_up = mu1
+    lam_down = mu0
+
+    for t in t0:
+        lam_up += a10 * np.exp(-b10 * (cur_t - t))
+        lam_down += a00 * np.exp(-b00 * (cur_t - t))
+    for t in t1:
+        lam_up += a11 * np.exp(-b11 * (cur_t - t))
+        lam_down += a01 * np.exp(-b01 * (cur_t - t))
     
-    for event_type, timestamps in enumerate([recent_s0, recent_s1]):
-        for t_i in timestamps:
-            time_diff = current_tick - t_i
-            if time_diff > 0:
-                intensities += alpha[:, event_type] * np.exp(-beta * time_diff)
-    return intensities
+    return lam_down, lam_up
 
 # The process that makes the predictions using parameters from estimator process
 
@@ -274,33 +285,25 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     y_true, y_pred = [], []
     current_params = None
     last_flag = 0 
-    start_tick = 100 
-    DELTA = 0.001
+    DELTA = 0.01
 
     
     print(f"[Predictor] Starting simulation of {total_ticks} ticks...")
     SPEED_MULTIPLIER = 500.0
     MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
 
-    for current_tick in range(start_tick, total_ticks):
-        # 1. Broadcast heartbeat instantly to RAM
+    for current_tick in range(total_ticks):
+        # Broadcast current market tick that is being simulated into estimator
         shared_tick.value = current_tick
 
-        # 2. Check for fresh parameters via the flag
+        # Check for fresh parameters via the flag esitimator shares
         if shared_flag.value != last_flag:
-            # Lock the array briefly to copy the floats safely
             with shared_params.get_lock():
-                p = shared_params[:]
+                params = shared_params[:]
              
-            # Reconstruct the dictionary format including DYNAMIC BETA
-            current_params = {
-                "mu": [p[0], p[1]],
-                "alpha": [[p[2], p[3]], [p[4], p[5]]],
-                "beta": p[6] # <--- Dynamic Beta mapped from RAM
-            }
             last_flag = shared_flag.value 
         
-        if current_params is None:
+        if params is None:
             time.sleep(0.01)
             continue
         

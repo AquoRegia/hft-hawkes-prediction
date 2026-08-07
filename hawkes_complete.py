@@ -3,6 +3,7 @@ import time
 import json
 import pandas as pd
 import numpy as np
+import math as m
 from pathlib import Path
 from multiprocessing import Process, Value, Array
 from sklearn.metrics import confusion_matrix, classification_report, accuracy_score
@@ -102,6 +103,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         h = 0
         r = 0
         prev_t = t_comb[0]
+        log_guard = m.e ** (-10)
         #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
         prev_state = None
         for i in range(len(t_comb)):
@@ -114,7 +116,8 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
                 phi0.append(np.exp(b00*(t-prev_t))*(phi0[-1]))
                 phi1.append(np.exp(b01*(t-prev_t))*(phi1[-1]+1))                
             if event == 0:
-                r += np.log(mu0 + a00*phi0[-1] + a01*phi1[-1])
+                lam0 = mu0 + a00*phi0[-1] + a01*phi1[-1]
+                r += np.log(max(lam0, log_guard))
                 h += a00/b00*(np.exp(-b00 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
                 prev_state = 0
 
@@ -125,7 +128,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
         Q_k = r + h
         L = Q_k - T * mu0
-        return L
+        return -L
 
     def log_l1(params):
         # Optimizes parameters that affect up intensity
@@ -136,8 +139,9 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         h = 0
         r = 0
         prev_t = t_comb[0]
+        log_guard = m.e ** (-10)
         prev_state = None
-        for i in len(t_comb):
+        for i in range(len(t_comb)):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
@@ -148,7 +152,8 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
                 phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]+1)) 
 
             if event == 1:
-                r += np.log(mu1 + a10*phi0[-1] + a11*phi1[-1])
+                lam1 = mu1 + a10*phi0[-1] + a11*phi1[-1]
+                r += np.log(max(lam1, log_guard))
                 h += a11/b11*(np.exp(-b11 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
                 prev_state = 1
 
@@ -159,15 +164,15 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
         Q_k = r + h
         L = Q_k - T * mu1
-        return L
+        return -L
 
     # Bounds for the 5 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
     bounds = [(1e-5, None)] * 3 + [(0.01, 50.0)] * 2
     
     # Run Optimizer using the (initial_guess)
-    res0 = minimize(-log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
-    res1 = minimize(-log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
+    res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
+    res1 = minimize(log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
     
     mu0, a00, a01, b00, b01 = res0.x #params for down intensity
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
@@ -193,14 +198,14 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
         # extracting up and down events and building queues 
 
         if current_market_tick > 1:
-            p_change = df_full["price_change"].iloc(current_market_tick)
+            p_change = df_full["price_change"].iloc[current_market_tick]
 
             if p_change > DELTA:
-                ts1.append(df_full["sec_t"].iloc(current_market_tick))
+                ts1.append(df_full["sec_t"].iloc[current_market_tick])
                 if len(ts1) > 10:
                     ts1.pop(0)
             if p_change < DELTA:
-                ts0.append(df_full["sec_t"].iloc(current_market_tick))
+                ts0.append(df_full["sec_t"].iloc[current_market_tick])
                 if len(ts0) > 10:
                     ts0.pop(0)
         
@@ -332,14 +337,14 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         ts0 = []
             
         if current_tick > 1:
-            p_change = df_full["price_change"].iloc(current_tick)
+            p_change = df_full["price_change"].iloc[current_tick]
 
             if p_change > DELTA:
-                ts1.append(df_full["sec_t"].iloc(current_tick))
+                ts1.append(df_full["sec_t"].iloc[current_tick])
                 if len(ts1) > 10:
                     ts1.pop(0)
             if p_change < DELTA:
-                ts0.append(df_full["sec_t"].iloc(current_tick))
+                ts0.append(df_full["sec_t"].iloc[current_tick])
                 if len(ts0) > 10:
                     ts0.pop(0)
 
@@ -409,7 +414,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     #print("ECONOMIC METRIC: REALIZED P&L (1-Tick Hold)")
     #print("="*50)
 
-
+    # Şu anlık kazanç bir şey ifade etmiyor, zaten borsa işlem ücreti platformdan platforma değişmiyor muydu ya?
     """
     cumulative_pnl = 0.0
     total_trades = 0
@@ -451,17 +456,14 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
 
 if __name__ == "__main__":
     DATA_FILE = Path("AKBNK_20240806.csv") 
-    PARAM_FILE = "params.json"
-    INT_FILE = "intensities.json"
+    trial_name = input("Enter a name for the trial: ")
 
-    # Clean up any leftover JSON files from previous test runs
-    for file in ['market_state.json', 'hawkes_params.json', 'market_state_temp.json', 'hawkes_params_temp.json']:
-        if os.path.exists(file):
-            os.remove(file)
+    PARAM_FILE = "params_" + trial_name + ".json"
+    INT_FILE = "intensities_" + trial_name + ".json"
 
-    print("=== STARTING QUANTITATIVE ARCHITECTURE ===")
+    print("=== Starting the Simulation ===")
     
-    # Creating Shared Memory Objects in RAM to leave SSD at peace
+    # Creating Shared Memory Objects in RAM to leave SSD in peace
     # 'i' = integer, 'd' = double precision float
     shared_tick = Value('i', 0)  #current processed tick in market
     shared_flag = Value('i', 0)  # Acts as a couter that is updated everytime there are new params available

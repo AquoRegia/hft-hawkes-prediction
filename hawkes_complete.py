@@ -90,15 +90,23 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             j+=1
     t_comb.extend((t0[x],0) for x in range(i,len(t0)))
     t_comb.extend((t1[y], 1) for y in range(j, len(t1)))  
-    T = t_comb[0][0] - t_comb[-1][0]
+    T = t_comb[-1][0] - t_comb[0][0]
 
     # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
 
     def log_l0(params):
         # Optimizes parameters that affect down intensity
         mu0, a00, a01, b00, b01 = params
-        phi0 = [0] 
-        phi1 = [0]
+
+        # Nelder Mead boundları takmıyosa niye argüman alıyor ya bu ne T^T
+        if mu0 < 1e-5 or a00 < 1e-5 or a01 < 1e-5 or b00 < 0.01 or b01 < 0.01:
+            return 1e12  
+
+        if mu0 > 5000.0 or b00 > 5000.0 or b01 > 5000.0 or a00 > 10000.0 or a01 > 10000.0:
+            return 1e12
+        
+        phi0 = 0 
+        phi1 = 0
         Q_k = 0
         h = 0
         r = 0
@@ -110,13 +118,13 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
-                phi0.append(np.exp(b00*(t-prev_t))*(phi0[-1]+1))
-                phi1.append(np.exp(b01*(t-prev_t))*(phi1[-1]))
+                phi0 += np.exp(-b00*(t-prev_t))*(phi0+1)
+                phi1 += np.exp(-b01*(t-prev_t))*(phi1)
             if prev_state == 1:
-                phi0.append(np.exp(b00*(t-prev_t))*(phi0[-1]))
-                phi1.append(np.exp(b01*(t-prev_t))*(phi1[-1]+1))                
+                phi0 += np.exp(-b00*(t-prev_t))*(phi0)
+                phi1 += np.exp(-b01*(t-prev_t))*(phi1+1)                
             if event == 0:
-                lam0 = mu0 + a00*phi0[-1] + a01*phi1[-1]
+                lam0 = mu0 + a00*phi0 + a01*phi1
                 r += np.log(max(lam0, log_guard))
                 h += a00/b00*(np.exp(-b00 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
                 prev_state = 0
@@ -133,8 +141,15 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
     def log_l1(params):
         # Optimizes parameters that affect up intensity
         mu1, a10, a11, b10, b11 = params
-        phi0 = [0] 
-        phi1 = [0]
+
+        if mu1 < 1e-5 or a10 < 1e-5 or a11 < 1e-5 or b10 < 0.01 or b11 < 0.01:
+            return 1e12  
+
+        if mu1 > 5000.0 or b10 > 5000.0 or b11 > 5000.0 or a10 > 10000.0 or a11 > 10000.0:
+            return 1e12
+        
+        phi0 = 0
+        phi1 = 0
         Q_k = 0
         h = 0
         r = 0
@@ -145,14 +160,14 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
-                phi0.append(np.exp(b10*(t-prev_t))*(phi0[-1]+1))
-                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]))
+                phi0 += np.exp(-b10*(t-prev_t))*(phi0+1)
+                phi1 += np.exp(-b11*(t-prev_t))*(phi1)
             if prev_state == 1:
-                phi0.append(np.exp(b10*(t-prev_t))*(phi0[-1]))
-                phi1.append(np.exp(b11*(t-prev_t))*(phi1[-1]+1)) 
+                phi0 += np.exp(-b10*(t-prev_t))*(phi0)
+                phi1 += np.exp(-b11*(t-prev_t))*(phi1+1)
 
             if event == 1:
-                lam1 = mu1 + a10*phi0[-1] + a11*phi1[-1]
+                lam1 = mu1 + a10*phi0 + a11*phi1
                 r += np.log(max(lam1, log_guard))
                 h += a11/b11*(np.exp(-b11 * (T - t)) - 1) # hadi bakalım ne olcak parametreler
                 prev_state = 1
@@ -168,7 +183,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
     # Bounds for the 5 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
-    bounds = [(1e-5, None)] * 3 + [(0.01, 50.0)] * 2
+    bounds = [(1e-5, 10000)] * 3 + [(0.01, 5000.0)] * 2
     
     # Run Optimizer using the (initial_guess)
     res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
@@ -180,7 +195,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
 # The process responsible for MLLE
 
-def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
+def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag, param_file):
     print("[Estimator] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
     DELTA = 0.01 # This is something to think about tbh
@@ -204,7 +219,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
                 ts1.append(df_full["sec_t"].iloc[current_market_tick])
                 if len(ts1) > 10:
                     ts1.pop(0)
-            if p_change < DELTA:
+            if p_change < - DELTA:
                 ts0.append(df_full["sec_t"].iloc[current_market_tick])
                 if len(ts0) > 10:
                     ts0.pop(0)
@@ -247,7 +262,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
                     }
                 }
                 
-                with open(PARAM_FILE, "w") as f:
+                with open(param_file, "a") as f:
                     json.dump(payload, f, indent=4)
                     print("Dumped parameters to .json file")
 
@@ -255,8 +270,6 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag):
             
             latency = time.time() - real_start_time
             print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
-
-# TODO: DÜZELT BURAYI DA (yeni array formatına uydur)
 
 def calculate_intensities(params, t0, t1, cur_t):
 
@@ -282,7 +295,7 @@ def calculate_intensities(params, t0, t1, cur_t):
 
 # The process that makes the predictions using parameters from estimator process
 
-def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
+def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_file):
     print("[Predictor] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
     total_ticks = len(df_full) 
@@ -298,8 +311,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
     # and simulates uneven arrival times as close as possible. Note that slowing down excessively gives 
     # too much time for estimator to run. On FPGA, I don't believe MLE can happen in much reasonable speeds.
 
-    SPEED_MULTIPLIER = 500.0
-    MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
+    SPEED_MULTIPLIER = 100.0
+    #MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
 
     for current_tick in range(1, total_ticks):
         # Broadcast current market tick that is being simulated into estimator
@@ -323,11 +336,12 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
         
         if delta_seconds > 0:
             sleep_time = delta_seconds / SPEED_MULTIPLIER
+            time.sleep(sleep_time)
             
-            # Only pause the CPU if the gap is meaningful
+            """# Only pause the CPU if the gap is meaningful
             if sleep_time > MIN_SLEEP_THRESHOLD:
                 time.sleep(sleep_time)
-
+            """
         # Process the current tick
         price_change = df_full['price_change'].iloc[current_tick]
         if pd.isna(price_change):
@@ -355,7 +369,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag):
                        "intensities:": [float(lam0), float(lam1)]
                       }
 
-            with open(PARAM_FILE, "w") as f:
+            with open(int_file, "a") as f:
                 json.dump(payload, f, indent=4)
                 print("Dumped intensities to .json file")
             
@@ -472,8 +486,8 @@ if __name__ == "__main__":
     shared_params = Array('d', [0.0] * 10) 
 
     # Pass the memory addresses into the processes
-    estimator_process = Process(target=run_estimator, args=(DATA_FILE, shared_tick, shared_params, shared_flag))
-    predictor_process = Process(target=run_predictor, args=(DATA_FILE, shared_tick, shared_params, shared_flag))
+    estimator_process = Process(target=run_estimator, args=(DATA_FILE, shared_tick, shared_params, shared_flag, PARAM_FILE))
+    predictor_process = Process(target=run_predictor, args=(DATA_FILE, shared_tick, shared_params, shared_flag, INT_FILE))
 
     estimator_process.start()
     predictor_process.start()

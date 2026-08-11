@@ -10,6 +10,7 @@ from sklearn.metrics import confusion_matrix, classification_report, accuracy_sc
 from scipy.optimize import minimize
 
 # Bu koda sormuşlar senin neren eğri, kod da cevaplamış, benim nerem doğru ki...
+# Kodu silip çöpe basmama ramak kaldı :D
 
 #Extracting and formatting data from the csv files
 
@@ -50,7 +51,6 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     bid_qty = df["bidqty"]
     ask_qty = df["askqty"]
 
-    #This is the most basic definition but not used rn
     df["midprice"] = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty)
     df['price_change'] = df['midprice'].diff()
 
@@ -63,6 +63,8 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     # We take a 4-tick sum, then shift it backwards 10 rows so it aligns with 't'
     df['future_sum_4'] = df['midprice'].rolling(window=4).sum().shift(-10)
     df['change_ratio'] = (df['future_sum_4'] - df['past_sum_4']) / df['past_sum_4']
+    df = df.dropna(subset=["change_ratio"])
+    df = df.reset_index(drop=True)
     df['mp_change'] = df["change_ratio"].diff()
     return df #all checks done ig?
 
@@ -90,8 +92,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             j+=1
     t_comb.extend((t0[x],0) for x in range(i,len(t0)))
     t_comb.extend((t1[y], 1) for y in range(j, len(t1)))  
-    T = t_comb[-1][0] - t_comb[0][0]
-
+    T = t_comb[-1][0]
     # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
 
     def log_l0(params):
@@ -102,7 +103,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         if mu0 < 1e-5 or a00 < 1e-5 or a01 < 1e-5 or b00 < 0.01 or b01 < 0.01:
             return 1e12  
 
-        if mu0 > 5000.0 or b00 > 5000.0 or b01 > 5000.0 or a00 > 10000.0 or a01 > 10000.0:
+        if mu0 > 20.0 or b00 > 20000.0 or b01 > 20000.0 or a00 > 20.0 or a01 > 20.0:
             return 1e12
         
         phi0 = 0 
@@ -110,7 +111,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         Q_k = 0
         h = 0
         r = 0
-        prev_t = t_comb[0]
+        prev_t = t_comb[0][0]
         log_guard = m.e ** (-10)
         #Small note: Phi are same across logl functions and in fpga implementation will be calculated once
         prev_state = None
@@ -118,11 +119,11 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
-                phi0 += np.exp(-b00*(t-prev_t))*(phi0+1)
-                phi1 += np.exp(-b01*(t-prev_t))*(phi1)
+                phi0 = np.exp(-b00*(t-prev_t))*(phi0+1)
+                phi1 = np.exp(-b01*(t-prev_t))*(phi1)
             if prev_state == 1:
-                phi0 += np.exp(-b00*(t-prev_t))*(phi0)
-                phi1 += np.exp(-b01*(t-prev_t))*(phi1+1)                
+                phi0 = np.exp(-b00*(t-prev_t))*(phi0)
+                phi1 = np.exp(-b01*(t-prev_t))*(phi1+1)                
             if event == 0:
                 lam0 = mu0 + a00*phi0 + a01*phi1
                 r += np.log(max(lam0, log_guard))
@@ -135,7 +136,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             prev_t = t
 
         Q_k = r + h
-        L = Q_k - T * mu0
+        L = Q_k - (t_comb[-1][0] - t_comb[0][0]) * mu0
         return -L
 
     def log_l1(params):
@@ -145,7 +146,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         if mu1 < 1e-5 or a10 < 1e-5 or a11 < 1e-5 or b10 < 0.01 or b11 < 0.01:
             return 1e12  
 
-        if mu1 > 5000.0 or b10 > 5000.0 or b11 > 5000.0 or a10 > 10000.0 or a11 > 10000.0:
+        if mu1 > 20.0 or b10 > 20000.0 or b11 > 20000.0 or a10 > 20.0 or a11 > 20.0:
             return 1e12
         
         phi0 = 0
@@ -153,18 +154,18 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         Q_k = 0
         h = 0
         r = 0
-        prev_t = t_comb[0]
+        prev_t = t_comb[0][0]
         log_guard = m.e ** (-10)
         prev_state = None
         for i in range(len(t_comb)):
             t = t_comb[i][0]
             event = t_comb[i][1]
             if prev_state == 0:
-                phi0 += np.exp(-b10*(t-prev_t))*(phi0+1)
-                phi1 += np.exp(-b11*(t-prev_t))*(phi1)
+                phi0 = np.exp(-b10*(t-prev_t))*(phi0+1)
+                phi1 = np.exp(-b11*(t-prev_t))*(phi1)
             if prev_state == 1:
-                phi0 += np.exp(-b10*(t-prev_t))*(phi0)
-                phi1 += np.exp(-b11*(t-prev_t))*(phi1+1)
+                phi0 = np.exp(-b10*(t-prev_t))*(phi0)
+                phi1 = np.exp(-b11*(t-prev_t))*(phi1+1)
 
             if event == 1:
                 lam1 = mu1 + a10*phi0 + a11*phi1
@@ -178,12 +179,12 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
             prev_t = t
 
         Q_k = r + h
-        L = Q_k - T * mu1
+        L = Q_k - (t_comb[-1][0] - t_comb[0][0]) * mu1
         return -L
 
     # Bounds for the 5 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
-    bounds = [(1e-5, 10000)] * 3 + [(0.01, 5000.0)] * 2
+    bounds = [(1e-5, 20)] * 3 + [(0.01, 20000.0)] * 2
     
     # Run Optimizer using the (initial_guess)
     res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
@@ -375,16 +376,26 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
             
         
         # Calculate Intensity Imbalance
-        imbalance = lam0 - lam1
+        """imbalance = lam0 - lam1
         CONFIDENCE_THRESHOLD = 0.2 # I HONESTLY DON'T KNOW!!!!!
 
+        
         # 3-CLASS LOGIC (UP=0, DOWN=2, SAME=1) (due to indexing of confusion matrix)
         if imbalance > CONFIDENCE_THRESHOLD:
             predicted_event = 2 # DOWN
         elif imbalance < -CONFIDENCE_THRESHOLD:
             predicted_event = 0 # UP
         else:
+            predicted_event = 1 # SAME"""
+
+        int_ratio = lam0/lam1
+        if int_ratio > 2:
+            predicted_event = 2 # DOWN
+        elif int_ratio < 0.5:
+            predicted_event = 0 # UP
+        else:
             predicted_event = 1 # SAME
+
 
         #TODO: Csv dosyasında değerlere bakarak (ve triallardan) adam akıllı theta belirle
         THETA = 0.002
@@ -469,7 +480,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
 # main execution part
 
 if __name__ == "__main__":
-    DATA_FILE = Path("AKBNK_20240806.csv") 
+    DATA_FILE = Path("AKBNK_20240816.csv") 
     trial_name = input("Enter a name for the trial: ")
 
     PARAM_FILE = "params_" + trial_name + ".json"

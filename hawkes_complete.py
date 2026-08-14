@@ -1,12 +1,11 @@
-import os
 import time
 import json
 import pandas as pd
 import numpy as np
 import math as m
 from pathlib import Path
-from multiprocessing import Process, Value, Array
-from sklearn.metrics import confusion_matrix, classification_report, accuracy_score
+from multiprocessing import Process, Value, Array, Queue
+from sklearn.metrics import confusion_matrix, classification_report
 from scipy.optimize import minimize
 
 # Bu koda sormuşlar senin neren eğri, kod da cevaplamış, benim nerem doğru ki...
@@ -20,6 +19,27 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     df_raw = pd.read_csv(csv_path)
     keep = [c for c in usecols if c in df_raw.columns]
     df = df_raw[keep].copy()
+
+    required = ["date", "bidpx", "askpx", "bidqty", "askqty", "volume"]
+
+    ##### önerilen kontroller
+    missing = set(required) - set(df_raw.columns)
+    if missing:
+        raise ValueError(f"Missing columns: {sorted(missing)}")
+
+    numeric = ["bidpx", "askpx", "bidqty", "askqty", "volume"]
+    df[numeric] = df[numeric].apply(pd.to_numeric, errors="coerce")
+
+    invalid = (
+        df[numeric].isna().any(axis=1)
+        | ~np.isfinite(df[numeric]).all(axis=1)
+        | ((df["bidqty"] + df["askqty"]) <= 0)
+    )
+
+    print(f"Dropping {invalid.sum()} invalid rows")
+    df = df.loc[~invalid].copy()
+
+    #####
 
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.dropna(subset=["date"])
@@ -218,16 +238,16 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag, param
 
             if p_change > DELTA:
                 ts1.append(df_full["sec_t"].iloc[current_market_tick])
-                if len(ts1) > 10:
+                if len(ts1) > 50:
                     ts1.pop(0)
             if p_change < - DELTA:
                 ts0.append(df_full["sec_t"].iloc[current_market_tick])
-                if len(ts0) > 10:
+                if len(ts0) > 50:
                     ts0.pop(0)
         
         real_start_time = time.time()
     
-        if len(ts0) > 2 and len(ts1) > 2:
+        if len(ts0) > 10 and len(ts1) > 10:
             # Run MLLE using the previous parameters as initial_guess
             param0, param1 = fit_hawkes_scipy(t0=ts0, t1=ts1, initial_guess=current_guess) 
 
@@ -264,7 +284,7 @@ def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag, param
                 }
                 
                 with open(param_file, "a") as f:
-                    json.dump(payload, f, indent=4)
+                    f.write(json.dumps(payload) + "\n")
                     print("Dumped parameters to .json file")
 
                 shared_flag.value = 0
@@ -314,6 +334,9 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
 
     SPEED_MULTIPLIER = 100.0
     #MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
+    
+    ts1 = []
+    ts0 = []
 
     for current_tick in range(1, total_ticks):
         # Broadcast current market tick that is being simulated into estimator
@@ -326,10 +349,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
              
             last_flag = shared_flag.value 
         
-        if params is None:
-            time.sleep(0.01)
-            continue
-        
+
         # simulation speed stuff
         current_time = df_full['sec_t'].iloc[current_tick]
         prev_time = df_full['sec_t'].iloc[current_tick - 1]
@@ -343,24 +363,25 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
             if sleep_time > MIN_SLEEP_THRESHOLD:
                 time.sleep(sleep_time)
             """
+        if params is None:
+            continue
+        
         # Process the current tick
         price_change = df_full['price_change'].iloc[current_tick]
         if pd.isna(price_change):
             continue
 
-        ts1 = []
-        ts0 = []
             
         if current_tick > 1:
             p_change = df_full["price_change"].iloc[current_tick]
 
             if p_change > DELTA:
                 ts1.append(df_full["sec_t"].iloc[current_tick])
-                if len(ts1) > 10:
+                if len(ts1) > 50:
                     ts1.pop(0)
-            if p_change < DELTA:
+            if p_change < - DELTA:
                 ts0.append(df_full["sec_t"].iloc[current_tick])
-                if len(ts0) > 10:
+                if len(ts0) > 50:
                     ts0.pop(0)
 
         lam0, lam1 = calculate_intensities(params, ts0, ts1, current_time)
@@ -371,7 +392,7 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
                       }
 
             with open(int_file, "a") as f:
-                json.dump(payload, f, indent=4)
+                f.write(json.dumps(payload) + "\n")
                 print("Dumped intensities to .json file")
             
         

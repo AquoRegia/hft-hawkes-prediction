@@ -7,6 +7,7 @@ from pathlib import Path
 from multiprocessing import Process, Value, Array, Queue
 from sklearn.metrics import confusion_matrix, classification_report
 from scipy.optimize import minimize
+from queue import Empty, Full
 
 # Bu koda sormuşlar senin neren eğri, kod da cevaplamış, benim nerem doğru ki...
 # Kodu silip çöpe basmama ramak kaldı :D
@@ -89,7 +90,7 @@ def load_and_clean_full_day(csv_path: Path) -> pd.DataFrame:
     return df #all checks done ig?
 
 
-def fit_hawkes_scipy(t0, t1, initial_guess):
+def fit_hawkes_scipy(t_comb, initial_guess):
     """Parameters:
     - t0: timestamp array of buy orders
     - t1: timestamp array of sell orders
@@ -99,19 +100,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         defined as such. 
     """
 
-    # order event types in a single list with tuples (time_stamp, event type)
-    t_comb = []
-    i = 0
-    j = 0
-    while i < len(t0) and j < len(t1):
-        if t0[i] < t1[j]:
-            t_comb.append((t0[i], 0))
-            i+=1
-        else:
-            t_comb.append((t1[j],1))
-            j+=1
-    t_comb.extend((t0[x],0) for x in range(i,len(t0)))
-    t_comb.extend((t1[y], 1) for y in range(j, len(t1)))  
+ 
     T = t_comb[-1][0]
     # Params for two intensities: two mu for base intensities, two alphas and betas for self, two for cross excitation
 
@@ -123,7 +112,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         if mu0 < 1e-5 or a00 < 1e-5 or a01 < 1e-5 or b00 < 0.01 or b01 < 0.01:
             return 1e12  
 
-        if mu0 > 20.0 or b00 > 20000.0 or b01 > 20000.0 or a00 > 20.0 or a01 > 20.0:
+        if mu0 > 20.0 or b00 > 20000.0 or b01 > 20000.0 or a00 > 100.0 or a01 > 100.0:
             return 1e12
         
         phi0 = 0 
@@ -166,7 +155,7 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
         if mu1 < 1e-5 or a10 < 1e-5 or a11 < 1e-5 or b10 < 0.01 or b11 < 0.01:
             return 1e12  
 
-        if mu1 > 20.0 or b10 > 20000.0 or b11 > 20000.0 or a10 > 20.0 or a11 > 20.0:
+        if mu1 > 20.0 or b10 > 20000.0 or b11 > 20000.0 or a10 > 100.0 or a11 > 100.0:
             return 1e12
         
         phi0 = 0
@@ -204,95 +193,141 @@ def fit_hawkes_scipy(t0, t1, initial_guess):
 
     # Bounds for the 5 parameters to avoid arbitrarily large and small values 
     # follows same order as unpacking
-    bounds = [(1e-5, 20)] * 3 + [(0.01, 20000.0)] * 2
+    bounds = [(1e-5, 100)] * 3 + [(0.01, 20000.0)] * 2
     
     # Run Optimizer using the (initial_guess)
-    res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead')
-    res1 = minimize(log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead')
+    res0 = minimize(log_l0, initial_guess[0], bounds=bounds, method='Nelder-Mead', options={
+        "maxiter": 3000,
+        "maxfev": 15000,
+        "xatol": 1e-5,
+        "fatol": 1e-5
+    })
+    res1 = minimize(log_l1, initial_guess[1], bounds=bounds, method='Nelder-Mead', options={
+        "maxiter": 3000,
+        "maxfev": 15000,
+        "xatol": 1e-5,
+        "fatol": 1e-5
+    })
+    if not res0.success:
+        raise RuntimeError(f"Down optimization failed: {res0.message}")
+
+    if not res1.success:
+        raise RuntimeError(f"Up optimization failed: {res1.message}")
     
     mu0, a00, a01, b00, b01 = res0.x #params for down intensity
     mu1, a10, a11, b10, b11 = res1.x #params for up inntensity
     return [mu0, a00, a01, b00, b01],[mu1, a10, a11, b10, b11]
 
 # The process responsible for MLLE
+def check_branching_matrix(param0, param1):
+    mu0, a00, a01, b00, b01 = param0
+    mu1, a10, a11, b10, b11 = param1
 
-def run_estimator(csv_path: Path, shared_tick, shared_params, shared_flag, param_file):
-    print("[Estimator] Booting up and loading data...")
-    df_full = load_and_clean_full_day(csv_path)
-    DELTA = 0.01 # This is something to think about tbh
+    branching_matrix = np.array([
+        [a00 / b00, a01 / b01],
+        [a10 / b10, a11 / b11]
+    ])
 
-    # Initialize the very first "Warm Start" guess to pass into optimizer
-    # Format: [mu0, a00, a01, b00, b01, mu1, a10, a11, b10, b11]
-    current_guess = np.array([[0.1, 0.1, 0.1, 0.5, 0.5], [0.1, 0.1, 0.1, 0.5, 0.5]]) #pure guesswork right now
-    ts0 = []
-    ts1 = []
-    print("[Estimator] Engine running. Waiting for Predictor...")
+    eigenvalues = np.linalg.eigvals(branching_matrix)
+    spectral_radius = np.max(np.abs(eigenvalues))
+    unstable = spectral_radius > 1.0
+
+    return unstable
+
+def run_estimator(event_queue, shared_params, shared_version, param_file):
+    print("[Estimator] Engine running. Waiting for event histories...")
+
+    current_guess = np.array([
+        [0.1, 0.1, 0.1, 0.5, 0.5],
+        [0.1, 0.1, 0.1, 0.5, 0.5]
+    ])
+
+    fit_count = 0
 
     while True:
-        current_market_tick = shared_tick.value
+        # Blocks until the predictor sends a new snapshot.
+        message = event_queue.get()
 
-        # extracting up and down events and building queues 
+        if message is None:
+            print("[Estimator] Shutdown requested.")
+            break
 
-        if current_market_tick > 1:
-            p_change = df_full["price_change"].iloc[current_market_tick]
+        current_tick, stream = message
 
-            if p_change > DELTA:
-                ts1.append(df_full["sec_t"].iloc[current_market_tick])
-                if len(ts1) > 50:
-                    ts1.pop(0)
-            if p_change < - DELTA:
-                ts0.append(df_full["sec_t"].iloc[current_market_tick])
-                if len(ts0) > 50:
-                    ts0.pop(0)
-        
-        real_start_time = time.time()
-    
-        if len(ts0) > 10 and len(ts1) > 10:
-            # Run MLLE using the previous parameters as initial_guess
-            param0, param1 = fit_hawkes_scipy(t0=ts0, t1=ts1, initial_guess=current_guess) 
+        if len(stream) <= 32:
+            continue
 
-            # Updates initial_guess for the next loop
-            current_guess = np.array([param0, param1])
-            
-            # Write to shared mem array
-            with shared_params.get_lock():
-                shared_params[:] = [*param0, *param1]                
-            
-            # Increment the flag to notify the predictor that new parameters have arrived
-            shared_flag.value += 1
+        # real_start_time = time.perf_counter()
 
-            # Log the values
-            if shared_flag.value == 50:
-                payload = {
-                    "parameters": {
-                        "mu": [float(param0[0]), float(param1[0])],
-                        "alpha": [
-                            [float(x) for x in param0[1:3]], 
-                            [float(x) for x in param1[1:3]]
-                        ],
-                        "beta": [
-                            [float(x) for x in param0[3:]], 
-                            [float(x) for x in param1[3:]]
-                        ],
-                        "a/b": [
-                            float(param0[1]) / float(param0[3]), 
-                            float(param0[2]) / float(param0[4]), 
-                            float(param1[1]) / float(param1[3]), 
-                            float(param1[2]) / float(param1[4])
-                        ]
-                    }
+        try:
+            param0, param1 = fit_hawkes_scipy(
+                stream,
+                initial_guess=current_guess
+            )
+        except Exception as exc:
+            print(f"[Estimator] Fit failed at tick {current_tick}: {exc}")
+            continue
+
+        new_params = [*param0, *param1]
+
+        if not np.all(np.isfinite(new_params)):
+            print(f"[Estimator] Non-finite parameters at tick {current_tick}")
+            continue
+
+        if (check_branching_matrix(param0, param1)):
+            print("Unstable parameters detected!")
+            continue
+
+        current_guess = np.array([param0, param1])
+
+        # Publish parameters atomically.
+        with shared_params.get_lock():
+            shared_params[:] = new_params
+
+        # Monotonically increasing version number; never reset it.
+        with shared_version.get_lock():
+            shared_version.value += 1
+            parameter_version = shared_version.value
+
+        fit_count += 1
+
+        if fit_count % 50 == 0:
+            payload = {
+                "tick": current_tick,
+                "parameter_version": parameter_version,
+                "parameters": {
+                    "mu": [
+                        float(param0[0]),
+                        float(param1[0])
+                    ],
+                    "alpha": [
+                        [float(x) for x in param0[1:3]],
+                        [float(x) for x in param1[1:3]]
+                    ],
+                    "beta": [
+                        [float(x) for x in param0[3:]],
+                        [float(x) for x in param1[3:]]
+                    ],
+                    "a/b": [
+                        float(param0[1]) / float(param0[3]),
+                        float(param0[2]) / float(param0[4]),
+                        float(param1[1]) / float(param1[3]),
+                        float(param1[2]) / float(param1[4])
+                    ]
                 }
-                
-                with open(param_file, "a") as f:
-                    f.write(json.dumps(payload) + "\n")
-                    print("Dumped parameters to .json file")
+            }
 
-                shared_flag.value = 0
-            
-            latency = time.time() - real_start_time
-            print(f"\n[Estimator] RAM updated! Compute: {latency:.3f}")
+            # JSON Lines format: one valid JSON object per line.
+            with open(param_file, "a") as f:
+                f.write(json.dumps(payload) + "\n")
 
-def calculate_intensities(params, t0, t1, cur_t):
+    #    latency = time.perf_counter() - real_start_time
+"""        print(
+            f"[Estimator] Tick {current_tick} fitted | "
+            f"version={parameter_version} | compute={latency:.3f}s"
+        )"""
+
+def calculate_intensities(params, stream, cur_t):
 
     # calculates the up/down intensities from the recent event timestamps and the current timestamp
     # t0: past down events
@@ -304,26 +339,48 @@ def calculate_intensities(params, t0, t1, cur_t):
     # order event types in a single list with tuples (time_stamp, event type)
     lam_up = mu1
     lam_down = mu0
-
-    for t in t0:
-        lam_up += a10 * np.exp(-b10 * (cur_t - t))
-        lam_down += a00 * np.exp(-b00 * (cur_t - t))
-    for t in t1:
-        lam_up += a11 * np.exp(-b11 * (cur_t - t))
-        lam_down += a01 * np.exp(-b01 * (cur_t - t))
+    for stamp in stream:
+        t = stamp[0]
+        if stamp[1] == 0:
+            lam_up += a10 * np.exp(-b10 * (cur_t - t))
+            lam_down += a00 * np.exp(-b00 * (cur_t - t))
+        if stamp[1]:
+            lam_up += a11 * np.exp(-b11 * (cur_t - t))
+            lam_down += a01 * np.exp(-b01 * (cur_t - t))
     
     return lam_down, lam_up
 
+def publish_latest_snapshot(event_queue, snapshot):
+    try:
+        event_queue.put_nowait(snapshot)
+        return
+    except Full:
+        pass
+
+    # Remove the obsolete snapshot.
+    try:
+        event_queue.get_nowait()
+    except Empty:
+        pass
+
+    try:
+        event_queue.put_nowait(snapshot)
+    except Full:
+        # The estimator or queue thread changed state between operations.
+        # Missing one request is acceptable because future snapshots contain
+        # the complete recent event histories.
+        pass
+
 # The process that makes the predictions using parameters from estimator process
 
-def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_file):
+def run_predictor(csv_path: Path, event_queue, shared_params, shared_version, int_file):
     print("[Predictor] Booting up and loading data...")
     df_full = load_and_clean_full_day(csv_path)
     total_ticks = len(df_full) 
     
     y_true, y_pred = [], []
     params = None
-    last_flag = 0 
+    last_version = 0
     DELTA = 0.01
 
     print(f"[Predictor] Starting simulation of {total_ticks} ticks...")
@@ -335,65 +392,73 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
     SPEED_MULTIPLIER = 100.0
     #MIN_SLEEP_THRESHOLD = 0.001 # 1 millisecond
     
-    ts1 = []
-    ts0 = []
+    stream = []
 
     for current_tick in range(1, total_ticks):
-        # Broadcast current market tick that is being simulated into estimator
-        shared_tick.value = current_tick
 
-        # Check for fresh parameters via the flag esitimator shares
-        if shared_flag.value != last_flag:
-            with shared_params.get_lock():
-                params = shared_params[:]
-             
-            last_flag = shared_flag.value 
-        
+        current_time = df_full["sec_t"].iloc[current_tick]
+        previous_time = df_full["sec_t"].iloc[current_tick - 1]
+        delta_seconds = current_time - previous_time
 
-        # simulation speed stuff
-        current_time = df_full['sec_t'].iloc[current_tick]
-        prev_time = df_full['sec_t'].iloc[current_tick - 1]
-        delta_seconds = current_time - prev_time
-        
         if delta_seconds > 0:
-            sleep_time = delta_seconds / SPEED_MULTIPLIER
-            time.sleep(sleep_time)
-            
-            """# Only pause the CPU if the gap is meaningful
-            if sleep_time > MIN_SLEEP_THRESHOLD:
-                time.sleep(sleep_time)
-            """
-        if params is None:
-            continue
-        
-        # Process the current tick
-        price_change = df_full['price_change'].iloc[current_tick]
+            time.sleep(delta_seconds / SPEED_MULTIPLIER)
+
+        price_change = df_full["price_change"].iloc[current_tick]
+
         if pd.isna(price_change):
             continue
 
-            
-        if current_tick > 1:
-            p_change = df_full["price_change"].iloc[current_tick]
+        new_event = False
 
-            if p_change > DELTA:
-                ts1.append(df_full["sec_t"].iloc[current_tick])
-                if len(ts1) > 50:
-                    ts1.pop(0)
-            if p_change < - DELTA:
-                ts0.append(df_full["sec_t"].iloc[current_tick])
-                if len(ts0) > 50:
-                    ts0.pop(0)
+        if price_change > DELTA:
+            stream.append((float(current_time), 1))
+            new_event = True
 
-        lam0, lam1 = calculate_intensities(params, ts0, ts1, current_time)
+            if len(stream) > 128:
+                stream.pop(0)
 
-        if last_flag == 49:
+        elif price_change < -DELTA:
+            stream.append((float(current_time), 0))
+            new_event = True
+
+            if len(stream) > 128:
+                stream.pop(0)
+
+        # Send a copy only after an event changes the histories.
+        if new_event:
+            snapshot = (
+                current_tick,
+                stream.copy()
+            )
+            publish_latest_snapshot(event_queue, snapshot)
+
+        # Read newly published parameters.
+        with shared_version.get_lock():
+            current_version = shared_version.value
+
+        if current_version != last_version:
+            with shared_params.get_lock():
+                params = list(shared_params[:])
+
+            last_version = current_version
+
+        # Histories still get constructed while waiting for the first fit.
+        if params is None:
+            continue
+
+        if new_event == False:
+            lam0, lam1 = calculate_intensities(params, stream, current_time)
+        else:
+            lam0, lam1 = calculate_intensities(params, stream[:-1], current_time)
+
+        if current_tick % 500 == 0:
             payload = {"time: ": current_time,
                        "intensities:": [float(lam0), float(lam1)]
                       }
 
             with open(int_file, "a") as f:
                 f.write(json.dumps(payload) + "\n")
-                print("Dumped intensities to .json file")
+                #print("Dumped intensities to .json file")
             
         
         # Calculate Intensity Imbalance
@@ -419,8 +484,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
 
 
         #TODO: Csv dosyasında değerlere bakarak (ve triallardan) adam akıllı theta belirle
-        THETA = 0.002
-        change_ratio = df_full["change_ratio"].iloc[current_tick]
+        THETA = 0.0002
+        change_ratio = df_full["change_ratio"].iloc[current_tick] #df_full["change_ratio"].iloc[current_tick]
         if change_ratio > THETA:
             actual_event = 0 # UP
         elif change_ratio < -THETA:
@@ -457,46 +522,8 @@ def run_predictor(csv_path: Path, shared_tick, shared_params, shared_flag, int_f
     print(classification_report(y_true, y_pred, labels=[0, 1, 2], target_names=["Price UP", "Price SAME", "Price DOWN"], zero_division=0))
     #print("\n" + "="*50)
 
-    #print("ECONOMIC METRIC: REALIZED P&L (1-Tick Hold)")
-    #print("="*50)
+  
 
-    # Şu anlık kazanç bir şey ifade etmiyor, zaten borsa işlem ücreti platformdan platforma değişmiyor muydu ya?
-    """
-    cumulative_pnl = 0.0
-    total_trades = 0
-    winning_trades = 0
-    
-    # Extract raw bid/ask arrays to calculate the cost of crossing the spread
-    scale = 1000.0 
-    ask_px = df_full['askpx'].values / scale
-    bid_px = df_full['bidpx'].values / scale
-    
-    # Calculate P&L for every prediction made
-    for i in range(len(y_pred) - 1):
-        pred = y_pred[i]
-        tick_idx = start_tick + i
-        
-        # Predict UP (0): Buy at current Ask, Sell at next Bid
-        if pred == 0: 
-            profit = bid_px[tick_idx + 1] - ask_px[tick_idx]
-            cumulative_pnl += profit
-            total_trades += 1
-            if profit > 0: winning_trades += 1
-            
-        # Predict DOWN (2): Short at current Bid, Buy to cover at next Ask
-        elif pred == 2:
-            profit = bid_px[tick_idx] - ask_px[tick_idx + 1]
-            cumulative_pnl += profit
-            total_trades += 1
-            if profit > 0: winning_trades += 1
-
-    win_rate = (winning_trades / total_trades * 100) if total_trades > 0 else 0.0
-    
-    print(f"Total Directional Trades Executed: {total_trades}")
-    print(f"Win Rate (After Spread Costs):     {win_rate:.2f}%")
-    print(f"Cumulative Gross P&L:              {cumulative_pnl:.4f} TRY")
-    print("="*50 + "\n")
-"""
 
 # main execution part
 
@@ -511,20 +538,57 @@ if __name__ == "__main__":
     
     # Creating Shared Memory Objects in RAM to leave SSD in peace
     # 'i' = integer, 'd' = double precision float
-    shared_tick = Value('i', 0)  #current processed tick in market
-    shared_flag = Value('i', 0)  # Acts as a couter that is updated everytime there are new params available
-
+    shared_version = Value("i", 0)
     # Array to hold all parameters
     shared_params = Array('d', [0.0] * 10) 
 
-    # Pass the memory addresses into the processes
-    estimator_process = Process(target=run_estimator, args=(DATA_FILE, shared_tick, shared_params, shared_flag, PARAM_FILE))
-    predictor_process = Process(target=run_predictor, args=(DATA_FILE, shared_tick, shared_params, shared_flag, INT_FILE))
+    # Only the newest fitting request needs to be retained.
+    event_queue = Queue(maxsize=1)
+
+    estimator_process = Process(
+        target=run_estimator,
+        args=(
+            event_queue,
+            shared_params,
+            shared_version,
+            PARAM_FILE
+        )
+    )
+
+    predictor_process = Process(
+        target=run_predictor,
+        args=(
+            DATA_FILE,
+            event_queue,
+            shared_params,
+            shared_version,
+            INT_FILE
+        )
+    )
 
     estimator_process.start()
     predictor_process.start()
 
-    predictor_process.join() 
-    estimator_process.terminate() 
+    predictor_process.join()
+
+    # Gracefully stop the estimator.
+    while True:
+        try:
+            event_queue.put(None, timeout=1)
+            break
+        except Full:
+            try:
+                event_queue.get_nowait()
+            except Empty:
+                pass
+
+    estimator_process.join(timeout=10)
+
+    if estimator_process.is_alive():
+        estimator_process.terminate()
+        estimator_process.join()
+
+    event_queue.close()
+    event_queue.join_thread()
     
     print("=== SIMULATION COMPLETE ===")
